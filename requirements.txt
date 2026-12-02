@@ -1,0 +1,6 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30
+pydantic>=2
+# tzdata is only needed on slim images whose base lacks the system zone
+# database; it makes zoneinfo work out of the box inside the container.
+tzdata>=2024.2

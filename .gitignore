@@ -1,0 +1,13 @@
+# local SQLite database and WAL sidecars
+/data/
+/data-*/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
