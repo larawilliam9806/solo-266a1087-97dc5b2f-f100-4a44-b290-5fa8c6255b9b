@@ -83,13 +83,63 @@ class Database:
     @contextmanager
     def connection(self):
         """Yield a connection, committing on success / rolling back on error,
-        and always closing it (the bare sqlite3 context manager does not)."""
+        and always closing it (the bare sqlite3 context manager does not).
+
+        NOTE: Python's sqlite3 legacy mode autocommits each SELECT — several
+        SELECTs on this connection do NOT share one snapshot.  Use
+        :meth:`snapshot` when a read must be consistent across statements,
+        and :meth:`immediate` for anything that writes (a deferred
+        read-then-write transaction can fail to upgrade once another process
+        commits in between — SQLITE_BUSY_SNAPSHOT, "database is locked").
+        """
         conn = self.connect()
         try:
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def snapshot(self):
+        """Yield a connection inside one explicit read transaction: every
+        SELECT sees the same WAL snapshot.  Never write here — upgrading a
+        read transaction after another writer committed fails immediately
+        with SQLITE_BUSY_SNAPSHOT; use :meth:`immediate` for writes.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                conn.execute("ROLLBACK")  # read-only: just release the snapshot
+        finally:
+            conn.close()
+
+    @contextmanager
+    def immediate(self):
+        """Yield a connection inside a ``BEGIN IMMEDIATE`` write transaction.
+
+        The write lock is taken up front, so the read-then-write upgrade
+        race (SQLITE_BUSY_SNAPSHOT) cannot occur: contenders are serialized
+        in-process by the RLock and across processes by SQLite's single
+        writer, waiting out ``busy_timeout`` instead of failing.  Keep the
+        critical section short — do slow, pure computation (e.g. segment
+        materialization math) BEFORE entering.
+        """
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+                else:
+                    conn.execute("COMMIT")
+            finally:
+                conn.close()
 
     def init(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)

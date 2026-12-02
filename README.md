@@ -18,6 +18,8 @@
 | 春跳跳过整个窗口，当天不补派 | 缺口分钟 fold 往返校验全部失败 → 当天无段，`daily_windows.status='skipped'`，无任何可领时刻，也不会事后补派 |
 | 改窗口后新领用按新窗口，已派任务可查回 | 改窗口自增 `window_ver`，使当天及以后的物化行失效并按新窗口重建；`dispatches` 快照当时的 `start_min/end_min`，永不被改动，可按站点+当地日查回 |
 | 并发领用安全 | 进程内锁 + SQLite `BEGIN IMMEDIATE` 写事务 + 唯一索引兜底；竞态落败方收到 409 |
+| 两进程共用库：查询与领用同时成功 | 所有写路径一律 `BEGIN IMMEDIATE`（`Database.immediate()`），杜绝 WAL 下“先读后写”升级失败（`SQLITE_BUSY_SNAPSHOT`/`UNIQUE` 冲突 → 500）；排期查询命中已物化数据时走纯只读快照，永不写库 |
+| 首次计算排期不阻塞改窗 | 逐分钟段计算在任何锁/事务之外完成，只在短的 `BEGIN IMMEDIATE` 事务内校验 `window_ver` 后落库；版本变了就按新版本重算，响应的窗口/版本/状态/UTC 段始终同属一版 |
 | 重启后状态一致 | WAL 持久化到卷；启动只在库为空时播种，重启不重建数据 |
 
 ### DST 段是怎么算出来的（`app/scheduling.py`）
@@ -80,6 +82,18 @@ BACKUP_DB_PATH=./data/backups.db uvicorn app.main:app --reload
 BASE_URL=http://localhost:8000 ./demo/demo.sh
 ```
 
+## 并发演示（本次修复的场景）
+
+`demo/demo_concurrency.sh` 复现并验证修复：排期未生成时，值班员查排期
+（API 容器进程）与另一进程的领用（`docker compose exec` 起的第二个进程，
+打开同一个 `/data/backups.db`）同时发生——两者都成功；随后 10 个并发领用
+（两个进程）对同一站点当地同一天仍只派一次；最后改窗后再查当天排期即为新版。
+
+```bash
+docker compose up --build -d
+./demo/demo_concurrency.sh
+```
+
 播种的 4 个演示站点：
 
 | code | 时区 | 窗口（当地） | 用途 |
@@ -100,16 +114,20 @@ python -m pytest tests/ -v
   春跳全跳过与部分跳过、边界短窗、时间校验）
 - `tests/test_api.py`：API 端到端（一次/日、回拨两段都可领但只派一次、
   春跳不补派、窗口改动、10 线程并发、模拟重启持久化、错误输入）
+- `tests/test_concurrency.py`：并发回归（两进程共库时查询与领用同时成功、
+  跨进程抢领只派一次、首次计算期间同进程改窗可提交且响应版本自洽、
+  改窗风暴下排期响应始终自洽）
 
 ## 目录
 
 ```
 app/
   scheduling.py   # 挂钟窗口 -> UTC 段（fold 往返校验 + 合并）
-  db.py           # SQLite 连接/WAL/schema/自动关闭连接的上下文
-  service.py      # 物化、领用事务、窗口改动、查询
+  db.py           # SQLite 连接/WAL/schema；只读连接与 BEGIN IMMEDIATE 写事务
+  service.py      # 锁外算段 + 短写事务物化、领用事务、窗口改动、查询
   main.py         # FastAPI 路由与播种
-demo/demo.sh      # 指定 UTC 时刻的 curl 演示
-tests/            # pytest 单元 + 集成测试
+demo/demo.sh              # 指定 UTC 时刻的 curl 演示
+demo/demo_concurrency.sh  # 两进程共库的并发演示（本次修复场景）
+tests/            # pytest 单元 + 集成 + 并发回归测试
 Dockerfile, docker-compose.yml, requirements.txt
 ```
